@@ -372,11 +372,508 @@ function ArcadeTab({ user, socket }) {
 }
 
 /* ---------------------------------------------------------------
+   Leaderboard tab
+--------------------------------------------------------------- */
+function LeaderboardTab({ user, socket }) {
+  const [data, setData] = useState(null);
+
+  const refresh = useCallback(() => {
+    api("/leaderboard").then(setData).catch(() => setData({ top: [], you: null }));
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  useEffect(() => {
+    if (!socket) return;
+    socket.on("points:changed", refresh);
+    return () => socket.off("points:changed", refresh);
+  }, [socket, refresh]);
+
+  const medal = (i) => (i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : null);
+
+  return (
+    <div className="ch-panel">
+      <div className="ch-admin-section">
+        <h3>Top 10</h3>
+        {data === null ? (
+          <div className="ch-empty">Loading leaderboard…</div>
+        ) : data.top.length === 0 ? (
+          <div className="ch-empty">No one's on the board yet.</div>
+        ) : (
+          <>
+            {data.top.map((u, i) => (
+              <div className={"ch-lb-row" + (u.key === user.key ? " ch-lb-you" : "")} key={u.key}>
+                <span className="ch-lb-rank">{medal(i) || `#${i + 1}`}</span>
+                <span className="ch-lb-name">{u.displayName}</span>
+                <span className="ch-lb-points">{u.points} pts</span>
+              </div>
+            ))}
+            {data.you && (
+              <div className="ch-lb-row ch-lb-you ch-lb-outside">
+                <span className="ch-lb-rank">#{data.you.rank}</span>
+                <span className="ch-lb-name">You</span>
+                <span className="ch-lb-points">{data.you.points} pts</span>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
+   Quizzes tab
+--------------------------------------------------------------- */
+function QuizBuilder({ onCreated, onCancel }) {
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [questions, setQuestions] = useState([{ question: "", options: ["", ""], correctIndex: 0, points: 50 }]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  function updateQuestion(i, patch) {
+    setQuestions((qs) => qs.map((q, idx) => (idx === i ? { ...q, ...patch } : q)));
+  }
+  function updateOption(qi, oi, value) {
+    setQuestions((qs) => qs.map((q, idx) => (idx === qi ? { ...q, options: q.options.map((o, j) => (j === oi ? value : o)) } : q)));
+  }
+  function addOption(qi) {
+    setQuestions((qs) => qs.map((q, idx) => (idx === qi && q.options.length < 5 ? { ...q, options: [...q.options, ""] } : q)));
+  }
+  function removeOption(qi, oi) {
+    setQuestions((qs) => qs.map((q, idx) => {
+      if (idx !== qi || q.options.length <= 2) return q;
+      const options = q.options.filter((_, j) => j !== oi);
+      const correctIndex = q.correctIndex >= options.length ? 0 : q.correctIndex;
+      return { ...q, options, correctIndex };
+    }));
+  }
+  function addQuestion() {
+    setQuestions((qs) => [...qs, { question: "", options: ["", ""], correctIndex: 0, points: 50 }]);
+  }
+  function removeQuestion(i) {
+    setQuestions((qs) => (qs.length > 1 ? qs.filter((_, idx) => idx !== i) : qs));
+  }
+
+  async function submit(e) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await api("/quizzes", { method: "POST", body: JSON.stringify({ title, description, questions }) });
+      onCreated();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="ch-builder" onSubmit={submit}>
+      {error && <div className="ch-error">{error}</div>}
+      <div className="ch-field">
+        <label>Quiz title</label>
+        <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Science Trivia" />
+      </div>
+      <div className="ch-field">
+        <label>Description (optional)</label>
+        <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="A quick one about the water cycle" />
+      </div>
+
+      {questions.map((q, qi) => (
+        <div className="ch-question-block" key={qi}>
+          <div className="ch-question-block-head">
+            <span>Question {qi + 1}</span>
+            {questions.length > 1 && <button type="button" className="ch-mini-btn danger" onClick={() => removeQuestion(qi)}>Remove</button>}
+          </div>
+          <div className="ch-field">
+            <input value={q.question} onChange={(e) => updateQuestion(qi, { question: e.target.value })} placeholder="Question text" />
+          </div>
+          {q.options.map((opt, oi) => (
+            <div className="ch-option-row" key={oi}>
+              <input
+                type="radio"
+                name={`correct-${qi}`}
+                checked={q.correctIndex === oi}
+                onChange={() => updateQuestion(qi, { correctIndex: oi })}
+              />
+              <input value={opt} onChange={(e) => updateOption(qi, oi, e.target.value)} placeholder={`Option ${oi + 1}`} />
+              {q.options.length > 2 && (
+                <button type="button" className="ch-mini-btn" onClick={() => removeOption(qi, oi)}>✕</button>
+              )}
+            </div>
+          ))}
+          <div className="ch-builder-row">
+            {q.options.length < 5 && <button type="button" className="ch-mini-btn" onClick={() => addOption(qi)}>+ Option</button>}
+            <label className="ch-points-input-label">
+              Points:
+              <input
+                type="number"
+                min="1"
+                className="ch-points-input"
+                value={q.points}
+                onChange={(e) => updateQuestion(qi, { points: Number(e.target.value) })}
+              />
+            </label>
+          </div>
+        </div>
+      ))}
+
+      <div className="ch-builder-row">
+        <button type="button" className="ch-mini-btn" onClick={addQuestion}>+ Add question</button>
+      </div>
+      <div className="ch-builder-row">
+        <button className="ch-btn-primary" disabled={busy} style={{ width: "auto", padding: "10px 22px" }}>
+          {busy ? "Creating…" : "Create quiz"}
+        </button>
+        <button type="button" className="ch-mini-btn" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+function QuizTaker({ quizId, onDone }) {
+  const [data, setData] = useState(null);
+  const [answers, setAnswers] = useState([]);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api(`/quizzes/${quizId}`).then((d) => {
+      setData(d);
+      if (d.attempt) {
+        setResult({ score: d.attempt.score, totalPossible: d.attempt.totalPossible, correctAnswers: d.questions.map((q) => q.correctIndex) });
+        setAnswers(d.attempt.answers);
+      } else {
+        setAnswers(new Array(d.questions.length).fill(null));
+      }
+    }).catch((err) => setError(err.message));
+  }, [quizId]);
+
+  async function submit(e) {
+    e.preventDefault();
+    setError("");
+    if (answers.some((a) => a === null)) { setError("Answer every question first."); return; }
+    setBusy(true);
+    try {
+      const res = await api(`/quizzes/${quizId}/submit`, { method: "POST", body: JSON.stringify({ answers }) });
+      setResult(res);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (error && !data) return <div className="ch-panel"><div className="ch-error" style={{ margin: 16 }}>{error}</div></div>;
+  if (!data) return <div className="ch-panel"><div className="ch-empty">Loading quiz…</div></div>;
+
+  return (
+    <div className="ch-panel">
+      <div className="ch-admin-section">
+        <button className="ch-mini-btn" onClick={onDone} style={{ marginBottom: 14 }}>← Back to quizzes</button>
+        <h3 style={{ fontSize: 16, color: "var(--text)", textTransform: "none", letterSpacing: 0 }}>{data.quiz.title}</h3>
+        {data.quiz.description && <p style={{ color: "var(--text-dim)", fontSize: 13, marginTop: -6 }}>{data.quiz.description}</p>}
+
+        {result && (
+          <div className="ch-quiz-result">
+            You scored <strong>{result.score}</strong> / {result.totalPossible} points
+          </div>
+        )}
+        {error && <div className="ch-error">{error}</div>}
+
+        <form onSubmit={submit}>
+          {data.questions.map((q, qi) => (
+            <div className="ch-question-block" key={q.id}>
+              <div className="ch-question-block-head"><span>{qi + 1}. {q.question}</span><span className="ch-role-pill">{q.points} pts</span></div>
+              {q.options.map((opt, oi) => {
+                const isChosen = answers[qi] === oi;
+                const showResult = !!result;
+                const isCorrect = showResult && result.correctAnswers[qi] === oi;
+                const isWrongChoice = showResult && isChosen && !isCorrect;
+                return (
+                  <button
+                    type="button"
+                    key={oi}
+                    className={
+                      "ch-quiz-option" +
+                      (isChosen ? " chosen" : "") +
+                      (isCorrect ? " correct" : "") +
+                      (isWrongChoice ? " wrong" : "")
+                    }
+                    disabled={!!result}
+                    onClick={() => setAnswers((a) => a.map((v, i) => (i === qi ? oi : v)))}
+                  >
+                    {opt}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+          {!result && (
+            <button className="ch-btn-primary" disabled={busy} style={{ marginTop: 8 }}>
+              {busy ? "Submitting…" : "Submit answers"}
+            </button>
+          )}
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function QuizzesTab({ user, socket }) {
+  const [quizzes, setQuizzes] = useState(null);
+  const [building, setBuilding] = useState(false);
+  const [taking, setTaking] = useState(null);
+
+  const refresh = useCallback(() => {
+    api("/quizzes").then(({ quizzes }) => setQuizzes(quizzes)).catch(() => setQuizzes([]));
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!socket) return;
+    socket.on("quizzes:changed", refresh);
+    return () => socket.off("quizzes:changed", refresh);
+  }, [socket, refresh]);
+
+  async function delQuiz(id) {
+    try { await api(`/quizzes/${id}`, { method: "DELETE" }); } catch { /* ignore */ }
+  }
+  async function toggleOpen(q) {
+    try { await api(`/quizzes/${q.id}`, { method: "PATCH", body: JSON.stringify({ isOpen: !q.isOpen }) }); } catch { /* ignore */ }
+  }
+
+  if (taking) return <QuizTaker quizId={taking} onDone={() => { setTaking(null); refresh(); }} />;
+
+  return (
+    <div className="ch-panel">
+      {user.isAdmin && (
+        <div className="ch-admin-section" style={{ borderBottom: "1px solid var(--border)" }}>
+          {building ? (
+            <QuizBuilder onCreated={() => { setBuilding(false); refresh(); }} onCancel={() => setBuilding(false)} />
+          ) : (
+            <button className="ch-mini-btn" onClick={() => setBuilding(true)}>+ Create quiz</button>
+          )}
+        </div>
+      )}
+      <div className="ch-admin-section">
+        {quizzes === null ? (
+          <div className="ch-empty">Loading quizzes…</div>
+        ) : quizzes.length === 0 ? (
+          <div className="ch-empty">{user.isAdmin ? "No quizzes yet — create one above." : "No quizzes yet. Check back soon."}</div>
+        ) : (
+          quizzes.map((q) => (
+            <div className="ch-user-row" key={q.id}>
+              <div className="ch-user-left">
+                <span className="ch-user-display">{q.title}</span>
+                <span className="ch-user-account">{q.questionCount} question{q.questionCount === 1 ? "" : "s"} · {q.totalPoints} pts total{!q.isOpen ? " · closed" : ""}</span>
+              </div>
+              {q.attempted && <span className="ch-role-pill">Scored {q.myScore}</span>}
+              <div className="ch-user-actions">
+                {(q.isOpen || q.attempted || user.isAdmin) && (
+                  <button className="ch-mini-btn" onClick={() => setTaking(q.id)}>
+                    {q.attempted ? "Review" : "Take quiz"}
+                  </button>
+                )}
+                {user.isAdmin && (
+                  <>
+                    <button className="ch-mini-btn" onClick={() => toggleOpen(q)}>{q.isOpen ? "Close" : "Reopen"}</button>
+                    <button className="ch-mini-btn danger" onClick={() => delQuiz(q.id)}>Delete</button>
+                  </>
+                )}
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
+   Predictions tab
+--------------------------------------------------------------- */
+function PredictionBuilder({ onCreated, onCancel }) {
+  const [question, setQuestion] = useState("");
+  const [options, setOptions] = useState(["", ""]);
+  const [pointsValue, setPointsValue] = useState(100);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  function updateOption(i, v) { setOptions((o) => o.map((x, idx) => (idx === i ? v : x))); }
+  function addOption() { if (options.length < 6) setOptions((o) => [...o, ""]); }
+  function removeOption(i) { if (options.length > 2) setOptions((o) => o.filter((_, idx) => idx !== i)); }
+
+  async function submit(e) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await api("/predictions", { method: "POST", body: JSON.stringify({ question, options, pointsValue }) });
+      onCreated();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="ch-builder" onSubmit={submit}>
+      {error && <div className="ch-error">{error}</div>}
+      <div className="ch-field">
+        <label>Question</label>
+        <input value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="Who wins Friday's game?" />
+      </div>
+      {options.map((opt, i) => (
+        <div className="ch-option-row" key={i}>
+          <input value={opt} onChange={(e) => updateOption(i, e.target.value)} placeholder={`Outcome ${i + 1}`} />
+          {options.length > 2 && <button type="button" className="ch-mini-btn" onClick={() => removeOption(i)}>✕</button>}
+        </div>
+      ))}
+      <div className="ch-builder-row">
+        {options.length < 6 && <button type="button" className="ch-mini-btn" onClick={addOption}>+ Outcome</button>}
+        <label className="ch-points-input-label">
+          Points for a correct pick:
+          <input type="number" min="1" className="ch-points-input" value={pointsValue} onChange={(e) => setPointsValue(Number(e.target.value))} />
+        </label>
+      </div>
+      <div className="ch-builder-row">
+        <button className="ch-btn-primary" disabled={busy} style={{ width: "auto", padding: "10px 22px" }}>
+          {busy ? "Creating…" : "Create prediction"}
+        </button>
+        <button type="button" className="ch-mini-btn" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+function PredictionCard({ prediction, user, onChanged }) {
+  const [error, setError] = useState("");
+  const [resolveChoice, setResolveChoice] = useState("");
+
+  async function pick(i) {
+    setError("");
+    try {
+      await api(`/predictions/${prediction.id}/pick`, { method: "POST", body: JSON.stringify({ choiceIndex: i }) });
+      onChanged();
+    } catch (err) { setError(err.message); }
+  }
+  async function lock() {
+    try { await api(`/predictions/${prediction.id}/lock`, { method: "PATCH" }); onChanged(); } catch { /* ignore */ }
+  }
+  async function resolve() {
+    if (resolveChoice === "") return;
+    try {
+      await api(`/predictions/${prediction.id}/resolve`, { method: "PATCH", body: JSON.stringify({ correctIndex: Number(resolveChoice) }) });
+      onChanged();
+    } catch (err) { setError(err.message); }
+  }
+  async function del() {
+    try { await api(`/predictions/${prediction.id}`, { method: "DELETE" }); onChanged(); } catch { /* ignore */ }
+  }
+
+  const totalPicks = prediction.counts ? Object.values(prediction.counts).reduce((a, b) => a + b, 0) : 0;
+
+  return (
+    <div className="ch-pred-card">
+      <div className="ch-pred-head">
+        <span className="ch-pred-question">{prediction.question}</span>
+        <span className={"ch-pred-status " + prediction.status}>{prediction.status}</span>
+      </div>
+      <div className="ch-pred-meta">{prediction.pointsValue} pts for a correct pick · by {prediction.createdBy}</div>
+      {error && <div className="ch-error">{error}</div>}
+
+      <div className="ch-pred-options">
+        {prediction.options.map((opt, i) => {
+          const isMine = prediction.myPick === i;
+          const isCorrect = prediction.status === "resolved" && prediction.correctIndex === i;
+          const pct = prediction.counts && totalPicks > 0 ? Math.round(((prediction.counts[i] || 0) / totalPicks) * 100) : null;
+          return (
+            <button
+              key={i}
+              className={"ch-pred-option" + (isMine ? " mine" : "") + (isCorrect ? " correct" : "")}
+              disabled={prediction.status !== "open" || prediction.myPick !== null}
+              onClick={() => pick(i)}
+            >
+              <span>{opt}{isMine ? " (your pick)" : ""}</span>
+              {pct !== null && <span className="ch-pred-pct">{pct}%</span>}
+            </button>
+          );
+        })}
+      </div>
+
+      {user.isAdmin && (
+        <div className="ch-builder-row" style={{ marginTop: 12 }}>
+          {prediction.status === "open" && <button className="ch-mini-btn" onClick={lock}>Lock picks</button>}
+          {prediction.status !== "resolved" && (
+            <>
+              <select className="ch-select" value={resolveChoice} onChange={(e) => setResolveChoice(e.target.value)}>
+                <option value="">Resolve as…</option>
+                {prediction.options.map((opt, i) => <option value={i} key={i}>{opt}</option>)}
+              </select>
+              <button className="ch-mini-btn" onClick={resolve}>Resolve</button>
+            </>
+          )}
+          <button className="ch-mini-btn danger" onClick={del}>Delete</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PredictionsTab({ user, socket }) {
+  const [predictions, setPredictions] = useState(null);
+  const [building, setBuilding] = useState(false);
+
+  const refresh = useCallback(() => {
+    api("/predictions").then(({ predictions }) => setPredictions(predictions)).catch(() => setPredictions([]));
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!socket) return;
+    socket.on("predictions:changed", refresh);
+    return () => socket.off("predictions:changed", refresh);
+  }, [socket, refresh]);
+
+  return (
+    <div className="ch-panel">
+      {user.isAdmin && (
+        <div className="ch-admin-section" style={{ borderBottom: "1px solid var(--border)" }}>
+          {building ? (
+            <PredictionBuilder onCreated={() => { setBuilding(false); refresh(); }} onCancel={() => setBuilding(false)} />
+          ) : (
+            <button className="ch-mini-btn" onClick={() => setBuilding(true)}>+ New prediction</button>
+          )}
+        </div>
+      )}
+      <div className="ch-admin-section" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        {predictions === null ? (
+          <div className="ch-empty">Loading predictions…</div>
+        ) : predictions.length === 0 ? (
+          <div className="ch-empty">{user.isAdmin ? "No predictions yet — create one above." : "No predictions yet. Check back soon."}</div>
+        ) : (
+          predictions.map((p) => <PredictionCard key={p.id} prediction={p} user={user} onChanged={refresh} />)
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
    Admin tab
 --------------------------------------------------------------- */
 function AdminTab({ user }) {
   const [users, setUsers] = useState(null);
   const [error, setError] = useState("");
+  const [awardKey, setAwardKey] = useState(null);
+  const [awardDelta, setAwardDelta] = useState("");
+  const [awardReason, setAwardReason] = useState("");
 
   const refresh = useCallback(() => {
     api("/users").then(({ users }) => setUsers(users)).catch((err) => setError(err.message));
@@ -394,6 +891,15 @@ function AdminTab({ user }) {
     try { await api(`/users/${key}`, { method: "DELETE" }); refresh(); }
     catch (err) { setError(err.message); }
   }
+  async function awardPoints(key) {
+    const delta = Number(awardDelta);
+    if (!delta) { setError("Enter a non-zero number of points."); return; }
+    try {
+      await api("/admin/points", { method: "POST", body: JSON.stringify({ userKey: key, delta, reason: awardReason }) });
+      setAwardKey(null); setAwardDelta(""); setAwardReason("");
+      refresh();
+    } catch (err) { setError(err.message); }
+  }
 
   return (
     <div className="ch-panel">
@@ -406,20 +912,41 @@ function AdminTab({ user }) {
           Object.entries(users)
             .sort((a, b) => a[1].displayName.localeCompare(b[1].displayName))
             .map(([key, u]) => (
-              <div className="ch-user-row" key={key}>
-                <div className="ch-user-left">
-                  <span className="ch-user-display">{u.displayName}</span>
-                  <span className="ch-user-account">@{u.accountName}</span>
+              <div key={key}>
+                <div className="ch-user-row">
+                  <div className="ch-user-left">
+                    <span className="ch-user-display">{u.displayName}</span>
+                    <span className="ch-user-account">@{u.accountName} · {u.points} pts</span>
+                  </div>
+                  <span className={"ch-role-pill" + (u.isAdmin ? " is-admin" : "")}>{u.isAdmin ? "Admin" : "Student"}</span>
+                  <div className="ch-user-actions">
+                    <button className="ch-mini-btn" onClick={() => setAwardKey(awardKey === key ? null : key)}>Points</button>
+                    <button className="ch-mini-btn" disabled={u.isAdmin && adminCount <= 1} onClick={() => toggleAdmin(key)}>
+                      {u.isAdmin ? "Remove admin" : "Make admin"}
+                    </button>
+                    <button className="ch-mini-btn danger" disabled={key === user.key} onClick={() => removeUser(key)}>
+                      Delete
+                    </button>
+                  </div>
                 </div>
-                <span className={"ch-role-pill" + (u.isAdmin ? " is-admin" : "")}>{u.isAdmin ? "Admin" : "Student"}</span>
-                <div className="ch-user-actions">
-                  <button className="ch-mini-btn" disabled={u.isAdmin && adminCount <= 1} onClick={() => toggleAdmin(key)}>
-                    {u.isAdmin ? "Remove admin" : "Make admin"}
-                  </button>
-                  <button className="ch-mini-btn danger" disabled={key === user.key} onClick={() => removeUser(key)}>
-                    Delete
-                  </button>
-                </div>
+                {awardKey === key && (
+                  <div className="ch-builder-row" style={{ marginBottom: 10, marginTop: -4 }}>
+                    <input
+                      type="number"
+                      className="ch-points-input"
+                      placeholder="+/- points"
+                      value={awardDelta}
+                      onChange={(e) => setAwardDelta(e.target.value)}
+                    />
+                    <input
+                      className="ch-add-game-bar-inline-input"
+                      placeholder="Reason (optional)"
+                      value={awardReason}
+                      onChange={(e) => setAwardReason(e.target.value)}
+                    />
+                    <button className="ch-mini-btn" onClick={() => awardPoints(key)}>Apply</button>
+                  </div>
+                )}
               </div>
             ))
         )}
@@ -448,6 +975,16 @@ export default function App() {
     setSocket(s);
     return () => s.disconnect();
   }, [user]);
+
+  // Keep the header's points display fresh whenever points change anywhere
+  useEffect(() => {
+    if (!socket) return;
+    function refreshMe() {
+      api("/me").then(({ user }) => setUser(user)).catch(() => {});
+    }
+    socket.on("points:changed", refreshMe);
+    return () => socket.off("points:changed", refreshMe);
+  }, [socket]);
 
   async function handleLogout() {
     try { await api("/logout", { method: "POST" }); } catch { /* ignore */ }
@@ -491,6 +1028,7 @@ export default function App() {
                 <div className={"ch-id-role" + (user.isAdmin ? " ch-badge-pink" : "")}>{user.isAdmin ? "Admin" : "Student"}</div>
               </div>
             </div>
+            <div className="ch-points-pill">🏅 {user.points ?? 0} pts</div>
             <button className="ch-icon-btn" onClick={() => setShowSettings(true)}>Settings</button>
             <button className="ch-icon-btn" onClick={handleLogout}>Log out</button>
           </div>
@@ -503,6 +1041,15 @@ export default function App() {
           <button className={"ch-tab" + (tab === "arcade" ? " active" : "")} onClick={() => setTab("arcade")}>
             🕹 Arcade
           </button>
+          <button className={"ch-tab" + (tab === "leaderboard" ? " active" : "")} onClick={() => setTab("leaderboard")}>
+            🏆 Leaderboard
+          </button>
+          <button className={"ch-tab" + (tab === "quizzes" ? " active" : "")} onClick={() => setTab("quizzes")}>
+            📝 Quizzes
+          </button>
+          <button className={"ch-tab" + (tab === "predictions" ? " active" : "")} onClick={() => setTab("predictions")}>
+            🔮 Predictions
+          </button>
           {user.isAdmin && (
             <button className={"ch-tab" + (tab === "admin" ? " active" : "")} onClick={() => setTab("admin")}>
               🛡 Admin
@@ -512,6 +1059,9 @@ export default function App() {
 
         {tab === "chat" && <ChatTab user={user} socket={socket} />}
         {tab === "arcade" && <ArcadeTab user={user} socket={socket} />}
+        {tab === "leaderboard" && <LeaderboardTab user={user} socket={socket} />}
+        {tab === "quizzes" && <QuizzesTab user={user} socket={socket} />}
+        {tab === "predictions" && <PredictionsTab user={user} socket={socket} />}
         {tab === "admin" && user.isAdmin && <AdminTab user={user} />}
       </div>
 

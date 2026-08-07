@@ -38,7 +38,13 @@ const sessionMiddleware = session({
 app.use(sessionMiddleware);
 
 function publicUser(u) {
-  return { key: u.key, accountName: u.accountName, displayName: u.displayName, isAdmin: !!u.isAdmin };
+  return {
+    key: u.key,
+    accountName: u.accountName,
+    displayName: u.displayName,
+    isAdmin: !!u.isAdmin,
+    points: u.points,
+  };
 }
 
 function requireAuth(req, res, next) {
@@ -82,6 +88,7 @@ app.post("/api/register", asyncRoute(async (req, res) => {
     displayName: dispTrim,
     passwordHash: bcrypt.hashSync(password, bcrypt.genSaltSync(10)),
     isAdmin: false,
+    points: store.STARTING_POINTS,
     createdAt: Date.now(),
   };
   await store.upsertUser(user);
@@ -105,10 +112,14 @@ app.post("/api/logout", (req, res) => {
   req.session.destroy(() => res.json({ ok: true }));
 });
 
-app.get("/api/me", (req, res) => {
+app.get("/api/me", asyncRoute(async (req, res) => {
   if (!req.session.user) return res.status(401).json({ error: "Not signed in." });
+  // Refresh from the DB each time so points earned elsewhere show up on load/refresh
+  const fresh = await store.getUserByKey(req.session.user.key);
+  if (!fresh) { req.session.destroy(() => {}); return res.status(401).json({ error: "Not signed in." }); }
+  req.session.user = publicUser(fresh);
   res.json({ user: req.session.user });
-});
+}));
 
 app.put("/api/me", requireAuth, asyncRoute(async (req, res) => {
   const { displayName, currentPassword, newPassword } = req.body || {};
@@ -183,6 +194,199 @@ app.post("/api/games", requireAdmin, asyncRoute(async (req, res) => {
 app.delete("/api/games/:id", requireAdmin, asyncRoute(async (req, res) => {
   await store.deleteGame(req.params.id);
   io.emit("games:deleted", req.params.id);
+  res.json({ ok: true });
+}));
+
+/* ---------------- Points & leaderboard ---------------- */
+app.get("/api/leaderboard", requireAuth, asyncRoute(async (req, res) => {
+  const top = await store.getTopUsers(10);
+  const inTop = top.some((u) => u.key === req.session.user.key);
+  const you = inTop ? null : { key: req.session.user.key, rank: await store.getUserRank(req.session.user.key), points: req.session.user.points };
+  res.json({ top, you });
+}));
+
+app.get("/api/points/history", requireAuth, asyncRoute(async (req, res) => {
+  res.json({ history: await store.getPointsHistory(req.session.user.key) });
+}));
+
+app.post("/api/admin/points", requireAdmin, asyncRoute(async (req, res) => {
+  const { userKey, delta, reason } = req.body || {};
+  const target = await store.getUserByKey(userKey);
+  if (!target) return res.status(404).json({ error: "User not found." });
+  const amount = Number(delta);
+  if (!Number.isFinite(amount) || amount === 0) return res.status(400).json({ error: "Enter a non-zero point amount." });
+  const newPoints = await store.addPoints(userKey, amount, (reason || "").trim() || "Admin adjustment");
+  io.emit("points:changed");
+  res.json({ points: newPoints });
+}));
+
+/* ---------------- Quizzes ---------------- */
+app.get("/api/quizzes", requireAuth, asyncRoute(async (req, res) => {
+  const quizzes = await store.getQuizzes();
+  const out = [];
+  for (const q of quizzes) {
+    const attempt = await store.getQuizAttempt(q.id, req.session.user.key);
+    out.push({ ...q, attempted: !!attempt, myScore: attempt ? attempt.score : null });
+  }
+  res.json({ quizzes: out });
+}));
+
+app.get("/api/quizzes/:id", requireAuth, asyncRoute(async (req, res) => {
+  const quiz = await store.getQuizMeta(req.params.id);
+  if (!quiz) return res.status(404).json({ error: "Quiz not found." });
+  const questions = await store.getQuizQuestions(req.params.id);
+  const attempt = await store.getQuizAttempt(req.params.id, req.session.user.key);
+
+  if (attempt || req.session.user.isAdmin) {
+    // already taken (or admin previewing) — safe to reveal correct answers
+    res.json({
+      quiz,
+      questions: questions.map((q) => ({ id: q.id, question: q.question, options: q.options, correctIndex: q.correctIndex, points: q.points })),
+      attempt,
+    });
+  } else {
+    // not yet taken — hide the correct answers
+    res.json({
+      quiz,
+      questions: questions.map((q) => ({ id: q.id, question: q.question, options: q.options, points: q.points })),
+      attempt: null,
+    });
+  }
+}));
+
+app.post("/api/quizzes", requireAdmin, asyncRoute(async (req, res) => {
+  const { title, description, questions } = req.body || {};
+  const titleTrim = (title || "").trim();
+  if (!titleTrim) return res.status(400).json({ error: "Give the quiz a title." });
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return res.status(400).json({ error: "Add at least one question." });
+  }
+  for (const q of questions) {
+    if (!q.question || !q.question.trim()) return res.status(400).json({ error: "Every question needs text." });
+    if (!Array.isArray(q.options) || q.options.filter((o) => o && o.trim()).length < 2) {
+      return res.status(400).json({ error: "Every question needs at least 2 options." });
+    }
+    if (typeof q.correctIndex !== "number" || q.correctIndex < 0 || q.correctIndex >= q.options.length) {
+      return res.status(400).json({ error: "Pick a valid correct answer for every question." });
+    }
+  }
+  const id = crypto.randomUUID();
+  await store.createQuiz({
+    id,
+    title: titleTrim,
+    description: (description || "").trim(),
+    createdBy: req.session.user.displayName,
+    createdAt: Date.now(),
+    questions: questions.map((q) => ({
+      question: q.question.trim(),
+      options: q.options.map((o) => o.trim()),
+      correctIndex: q.correctIndex,
+      points: Number(q.points) > 0 ? Number(q.points) : 50,
+    })),
+  });
+  io.emit("quizzes:changed");
+  res.json({ id });
+}));
+
+app.post("/api/quizzes/:id/submit", requireAuth, asyncRoute(async (req, res) => {
+  const quiz = await store.getQuizMeta(req.params.id);
+  if (!quiz || !quiz.isOpen) return res.status(404).json({ error: "This quiz isn't available." });
+  const existing = await store.getQuizAttempt(req.params.id, req.session.user.key);
+  if (existing) return res.status(409).json({ error: "You've already completed this quiz." });
+
+  const { answers } = req.body || {};
+  const questions = await store.getQuizQuestions(req.params.id);
+  if (!Array.isArray(answers) || answers.length !== questions.length) {
+    return res.status(400).json({ error: "Answer every question before submitting." });
+  }
+
+  const result = await store.submitQuizAttempt({ quizId: req.params.id, userKey: req.session.user.key, answers });
+  const fresh = await store.getUserByKey(req.session.user.key);
+  req.session.user = publicUser(fresh);
+  io.emit("points:changed");
+  res.json({ ...result, correctAnswers: questions.map((q) => q.correctIndex) });
+}));
+
+app.get("/api/quizzes/:id/attempts", requireAdmin, asyncRoute(async (req, res) => {
+  res.json({ attempts: await store.getQuizAttempts(req.params.id) });
+}));
+
+app.patch("/api/quizzes/:id", requireAdmin, asyncRoute(async (req, res) => {
+  const { isOpen } = req.body || {};
+  await store.setQuizOpen(req.params.id, !!isOpen);
+  io.emit("quizzes:changed");
+  res.json({ ok: true });
+}));
+
+app.delete("/api/quizzes/:id", requireAdmin, asyncRoute(async (req, res) => {
+  await store.deleteQuiz(req.params.id);
+  io.emit("quizzes:changed");
+  res.json({ ok: true });
+}));
+
+/* ---------------- Prediction league ---------------- */
+app.get("/api/predictions", requireAuth, asyncRoute(async (req, res) => {
+  const predictions = await store.getPredictions();
+  const out = [];
+  for (const p of predictions) {
+    const pick = await store.getPredictionPick(p.id, req.session.user.key);
+    const counts = p.status === "resolved" ? await store.getPredictionPickCounts(p.id) : null;
+    out.push({ ...p, myPick: pick ? pick.choiceIndex : null, counts });
+  }
+  res.json({ predictions: out });
+}));
+
+app.post("/api/predictions", requireAdmin, asyncRoute(async (req, res) => {
+  const { question, options, pointsValue } = req.body || {};
+  const qTrim = (question || "").trim();
+  const cleanOptions = Array.isArray(options) ? options.map((o) => (o || "").trim()).filter(Boolean) : [];
+  if (!qTrim) return res.status(400).json({ error: "Enter a question." });
+  if (cleanOptions.length < 2) return res.status(400).json({ error: "Add at least 2 possible outcomes." });
+  const points = Number(pointsValue) > 0 ? Number(pointsValue) : 100;
+
+  const id = crypto.randomUUID();
+  await store.createPrediction({ id, question: qTrim, options: cleanOptions, pointsValue: points, createdBy: req.session.user.displayName, createdAt: Date.now() });
+  io.emit("predictions:changed");
+  res.json({ id });
+}));
+
+app.post("/api/predictions/:id/pick", requireAuth, asyncRoute(async (req, res) => {
+  const prediction = await store.getPrediction(req.params.id);
+  if (!prediction || prediction.status !== "open") return res.status(400).json({ error: "Predictions are closed for this one." });
+  const existing = await store.getPredictionPick(req.params.id, req.session.user.key);
+  if (existing) return res.status(409).json({ error: "You've already made your pick." });
+
+  const { choiceIndex } = req.body || {};
+  if (typeof choiceIndex !== "number" || choiceIndex < 0 || choiceIndex >= prediction.options.length) {
+    return res.status(400).json({ error: "Pick a valid option." });
+  }
+  await store.submitPredictionPick(req.params.id, req.session.user.key, choiceIndex);
+  io.emit("predictions:changed");
+  res.json({ ok: true });
+}));
+
+app.patch("/api/predictions/:id/lock", requireAdmin, asyncRoute(async (req, res) => {
+  await store.setPredictionStatus(req.params.id, "locked");
+  io.emit("predictions:changed");
+  res.json({ ok: true });
+}));
+
+app.patch("/api/predictions/:id/resolve", requireAdmin, asyncRoute(async (req, res) => {
+  const { correctIndex } = req.body || {};
+  const prediction = await store.getPrediction(req.params.id);
+  if (!prediction) return res.status(404).json({ error: "Prediction not found." });
+  if (typeof correctIndex !== "number" || correctIndex < 0 || correctIndex >= prediction.options.length) {
+    return res.status(400).json({ error: "Pick a valid outcome." });
+  }
+  const result = await store.resolvePrediction(req.params.id, correctIndex);
+  io.emit("predictions:changed");
+  io.emit("points:changed");
+  res.json(result);
+}));
+
+app.delete("/api/predictions/:id", requireAdmin, asyncRoute(async (req, res) => {
+  await store.deletePrediction(req.params.id);
+  io.emit("predictions:changed");
   res.json({ ok: true });
 }));
 
